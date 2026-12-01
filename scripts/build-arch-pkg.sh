@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="$ROOT_DIR/release/arch"
-VERSION="$(node -p "require('$ROOT_DIR/package.json').version")"
+# Chemin passé en argument (pas interpolé dans le code JavaScript).
+VERSION="$(node -p 'require(process.argv[1]).version' "$ROOT_DIR/package.json")"
 
 echo "[1/3] Compilation TypeScript + Renderer..."
 cd "$ROOT_DIR"
@@ -14,6 +15,8 @@ mkdir -p "$PKG_DIR"
 TARBALL="mygdoc-${VERSION}.tar.gz"
 tar --exclude='node_modules' --exclude='release' --exclude='.git' \
   -czf "$PKG_DIR/$TARBALL" -C "$ROOT_DIR" .
+# Somme réelle au lieu de 'SKIP' : makepkg vérifie que l'archive n'a pas changé.
+TARBALL_SHA256="$(sha256sum "$PKG_DIR/$TARBALL" | cut -d' ' -f1)"
 
 echo "[3/3] Génération du PKGBUILD CachyOS / Arch Linux..."
 cat > "$PKG_DIR/PKGBUILD" <<EOF
@@ -28,12 +31,15 @@ license=('MIT')
 depends=('electron' 'libsecret' 'nss')
 makedepends=('nodejs' 'npm')
 source=("${TARBALL}")
-sha256sums=('SKIP')
+sha256sums=('${TARBALL_SHA256}')
 
 build() {
   cd "\$srcdir"
   npm ci --ignore-scripts
   npm run build
+  # Le paquet utilise l'electron du système : ne pas embarquer electron, electron-builder,
+  # esbuild, typescript… (plusieurs centaines de Mo) dans /usr/lib/mygdoc.
+  npm prune --omit=dev
 }
 
 package() {

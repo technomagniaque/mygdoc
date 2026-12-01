@@ -35,6 +35,17 @@ Client de bureau Linux natif (Debian 13 Trixie & CachyOS / Arch Linux sous KDE P
      -d '{"method":"chrome_list_tabs"}'
    ```
 
+## Connexion Google : ce que fait MyGDoc pour passer la détection (à connaître)
+
+Google refuse les connexions depuis un navigateur intégré (Electron). Pour se connecter quand même, MyGDoc se fait passer pour Google Chrome :
+
+- `User-Agent` sans `Electron/…` et en-têtes `Sec-CH-UA` annonçant la marque « Google Chrome » (`src/main/session-config.ts`, `src/main/ua-helpers.ts`) ;
+- `--disable-blink-features=AutomationControlled`, `navigator.webdriver = false` et `navigator.userAgentData` reconstruit (`src/main/main.ts`, `src/preload/gdocs-preload.ts`) ;
+- mode de secours « firefox-login » : User-Agent Firefox sur `accounts.google.com` alors que le moteur reste Chromium ;
+- pas de DarkReader ni d'enveloppe `fetch` sur les pages de connexion (BotGuard).
+
+Risques : contraire aux conditions d'utilisation de Google, détection possible (vérifications supplémentaires, connexion refusée, voire restriction du compte), et connexion cassée à chaque changement de BotGuard. Le mode « firefox-login » est le plus détectable (empreinte Chromium + User-Agent Firefox). À utiliser avec un compte dont la perte de session n'est pas critique.
+
 ## Raccourcis clavier
 
 - `Ctrl+T` : Nouveau Google Doc
@@ -56,7 +67,7 @@ npm start
 
 ```bash
 npm run dist:deb
-# Artefact : release/mygdoc_1.0.0_amd64.deb
+# Artefact : release/mygdoc_<version>_amd64.deb (version de package.json)
 ```
 
 ### Empaquetage CachyOS / Arch Linux (`PKGBUILD`)
