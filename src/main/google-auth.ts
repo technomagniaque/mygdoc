@@ -1,8 +1,9 @@
 import { safeStorage, shell } from 'electron';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import { google } from 'googleapis';
-import { OAuth2Client, Credentials } from 'google-auth-library';
+import { CodeChallengeMethod, OAuth2Client, Credentials } from 'google-auth-library';
 import { getOAuthCredentialsFilePath, getOAuthTokenFilePath } from './app-paths';
 import { OAuthCredentialsInput } from '../shared/types';
 
@@ -30,6 +31,8 @@ export class GoogleAuthManager {
       clientSecret: input.clientSecret.trim(),
     };
     fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    // `mode` ne s'applique qu'à la création : resserrer aussi un fichier déjà existant.
+    fs.chmodSync(filePath, 0o600);
     this.oauth2Client = null;
     this.connected = false;
   }
@@ -56,7 +59,10 @@ export class GoogleAuthManager {
         return { clientId: installed.client_id, clientSecret: installed.client_secret };
       }
       return null;
-    } catch {
+    } catch (err) {
+      console.error(
+        `[mygdoc] ${filePath} illisible : ${err instanceof Error ? err.message : String(err)}`
+      );
       return null;
     }
   }
@@ -67,9 +73,18 @@ export class GoogleAuthManager {
     if (safeStorage.isEncryptionAvailable()) {
       const encrypted = safeStorage.encryptString(serialized);
       fs.writeFileSync(filePath, encrypted, { mode: 0o600 });
+      if (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text') {
+        console.warn(
+          '[mygdoc] Aucun trousseau (KWallet / libsecret) : le jeton OAuth2 est chiffré avec une clé fixe de Chromium, donc protégé seulement par les droits 0600.'
+        );
+      }
     } else {
+      console.warn(
+        `[mygdoc] safeStorage indisponible : jeton OAuth2 enregistré en clair dans ${filePath} (droits 0600).`
+      );
       fs.writeFileSync(filePath, Buffer.from(`PLAIN:${serialized}`, 'utf-8'), { mode: 0o600 });
     }
+    fs.chmodSync(filePath, 0o600);
   }
 
   private loadTokens(): Credentials | null {
@@ -86,8 +101,14 @@ export class GoogleAuthManager {
         const decrypted = safeStorage.decryptString(raw);
         return JSON.parse(decrypted) as Credentials;
       }
+      console.error(
+        `[mygdoc] ${filePath} est chiffré mais safeStorage est indisponible (trousseau verrouillé ?) : reconnexion Google Drive nécessaire.`
+      );
       return null;
-    } catch {
+    } catch (err) {
+      console.error(
+        `[mygdoc] Jeton OAuth2 illisible (${filePath}) : ${err instanceof Error ? err.message : String(err)}`
+      );
       return null;
     }
   }
@@ -119,14 +140,28 @@ export class GoogleAuthManager {
       );
     }
 
+    // Anti-CSRF sur le port de rappel local : sans `state`, n'importe quelle page ouverte
+    // pendant la connexion pouvait appeler /oauth2callback avec le code d'un AUTRE compte,
+    // et les imports Dolphin seraient partis vers le Drive de l'attaquant.
+    // PKCE (S256) lie en plus le code à ce processus.
+    const expectedState = crypto.randomBytes(32).toString('base64url');
+    const pkceClient = new google.auth.OAuth2(creds.clientId, creds.clientSecret);
+    const { codeVerifier, codeChallenge } = await pkceClient.generateCodeVerifierAsync();
+    if (!codeChallenge) {
+      throw new Error('Impossible de générer le défi PKCE OAuth2.');
+    }
+
     await new Promise<void>((resolve, reject) => {
       const server = http.createServer();
       let settled = false;
+      let redirectUri = '';
 
       const finish = (err?: Error) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timeout);
         server.close();
+        server.closeAllConnections();
         if (err) reject(err);
         else resolve();
       };
@@ -135,31 +170,40 @@ export class GoogleAuthManager {
         finish(new Error('Délai d’authentification OAuth2 dépassé (3 minutes)'));
       }, 180_000);
 
+      server.on('error', (err) => finish(err));
+
       server.on('request', async (req, res) => {
-        if (!req.url || !req.url.startsWith('/oauth2callback')) {
+        if (req.method !== 'GET' || !req.url || !req.url.startsWith('/oauth2callback')) {
           res.writeHead(404);
           res.end('Not found');
           return;
         }
 
-        const addr = server.address();
-        const port = typeof addr === 'object' && addr ? addr.port : 0;
-        const reqUrl = new URL(req.url, `http://127.0.0.1:${port}`);
+        const reqUrl = new URL(req.url, redirectUri);
+        const state = reqUrl.searchParams.get('state') || '';
+        const stateOk =
+          state.length === expectedState.length &&
+          crypto.timingSafeEqual(Buffer.from(state), Buffer.from(expectedState));
+        if (!stateOk) {
+          // Requête étrangère : on la refuse sans interrompre la vraie connexion en cours.
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h2>Requête OAuth2 refusée (paramètre state invalide).</h2>');
+          return;
+        }
+
         const code = reqUrl.searchParams.get('code');
         const errorParam = reqUrl.searchParams.get('error');
 
         if (errorParam || !code) {
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end('<h2>Authentification annulée ou refusée.</h2><p>Vous pouvez fermer cet onglet.</p>');
-          clearTimeout(timeout);
           finish(new Error(`OAuth2 refusé : ${errorParam || 'code absent'}`));
           return;
         }
 
         try {
-          const redirectUri = `http://127.0.0.1:${port}/oauth2callback`;
           const client = new google.auth.OAuth2(creds.clientId, creds.clientSecret, redirectUri);
-          const { tokens } = await client.getToken(code);
+          const { tokens } = await client.getToken({ code, codeVerifier, redirect_uri: redirectUri });
           client.setCredentials(tokens);
           client.on('tokens', (newTokens) => {
             this.saveTokens({ ...client.credentials, ...newTokens });
@@ -173,12 +217,10 @@ export class GoogleAuthManager {
           res.end(
             '<h2>Connexion Google Drive réussie !</h2><p>Vous pouvez fermer cet onglet et revenir à Google Docs Desktop.</p>'
           );
-          clearTimeout(timeout);
           finish();
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end('<h2>Erreur lors de l’échange du jeton OAuth2.</h2>');
-          clearTimeout(timeout);
           finish(err instanceof Error ? err : new Error(String(err)));
         }
       });
@@ -186,16 +228,25 @@ export class GoogleAuthManager {
       server.listen(0, '127.0.0.1', () => {
         const addr = server.address();
         const port = typeof addr === 'object' && addr ? addr.port : 0;
-        const redirectUri = `http://127.0.0.1:${port}/oauth2callback`;
+        redirectUri = `http://127.0.0.1:${port}/oauth2callback`;
         const client = new google.auth.OAuth2(creds.clientId, creds.clientSecret, redirectUri);
 
         const authUrl = client.generateAuthUrl({
           access_type: 'offline',
           prompt: 'consent',
           scope: DRIVE_SCOPES,
+          state: expectedState,
+          code_challenge_method: CodeChallengeMethod.S256,
+          code_challenge: codeChallenge,
         });
 
-        void shell.openExternal(authUrl);
+        shell.openExternal(authUrl).catch((err) => {
+          finish(
+            new Error(
+              `Impossible d’ouvrir le navigateur pour OAuth2 : ${err instanceof Error ? err.message : String(err)}`
+            )
+          );
+        });
       });
     });
   }
