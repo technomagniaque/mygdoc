@@ -27,7 +27,12 @@ export interface HostApi {
   connectOAuth: () => Promise<{ ok: boolean; error?: string }>;
   saveOAuthCredentials: (creds: OAuthCredentialsInput) => Promise<void>;
   disconnectOAuth: () => Promise<void>;
-  checkExtensionUpdate: () => Promise<{ updated: boolean; version?: string }>;
+  checkExtensionUpdate: () => Promise<{
+    updated: boolean;
+    version?: string;
+    pendingRestart?: boolean;
+    error?: string;
+  }>;
   setRemoteBridgeEnabled: (enabled: boolean) => Promise<void>;
   setRemoteBridgePaused: (paused: boolean) => Promise<void>;
   setRemoteBridgeAllowEvaluate: (allow: boolean) => Promise<void>;

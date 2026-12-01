@@ -216,7 +216,8 @@ export function registerIpcHandlers(ctx: AppContext): void {
 
   guard(ctx, IPC_CHANNELS.EXTENSION_CHECK_UPDATE, 'host', async () => {
     const res = await checkForExtensionUpdateSilently();
-    if (res.version) {
+    // Une version préparée pour le prochain démarrage n'est pas encore celle qui tourne.
+    if (res.version && !res.pendingRestart) {
       ctx.extensionStatus.version = res.version;
       ctx.broadcastState();
     }

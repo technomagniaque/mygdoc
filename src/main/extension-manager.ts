@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { getExtensionsBaseDir } from './app-paths';
 import { unpackCrxToDir } from './crx-parser';
+import { buildCleanChromeUserAgent } from './ua-helpers';
 
 export const GDOCS_OFFLINE_EXTENSION_ID = 'ghbmnnjooekpmoecnnnilnnbdlolhkhi';
 const UPDATE_CHECK_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -21,6 +22,11 @@ export interface ExtensionLoadResult {
 
 function getExtensionDir(): string {
   return path.join(getExtensionsBaseDir(), GDOCS_OFFLINE_EXTENSION_ID);
+}
+
+/** Nouvelle version téléchargée pendant l'exécution, installée au prochain démarrage. */
+function getStagedExtensionDir(): string {
+  return `${getExtensionDir()}.next`;
 }
 
 function getMetaPath(): string {
@@ -69,8 +75,7 @@ export async function downloadAndInstallExtension(): Promise<string | undefined>
   const response = await fetch(url, {
     redirect: 'follow',
     headers: {
-      'User-Agent':
-        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+      'User-Agent': buildCleanChromeUserAgent(),
     },
   });
 
@@ -83,17 +88,53 @@ export async function downloadAndInstallExtension(): Promise<string | undefined>
   const arrayBuffer = await response.arrayBuffer();
   const crxBuffer = Buffer.from(arrayBuffer);
   const extDir = getExtensionDir();
+  const currentVersion = readManifestVersion(extDir);
 
-  unpackCrxToDir(crxBuffer, extDir);
-  const version = readManifestVersion(extDir);
-  writeMeta({ lastCheckedAt: Date.now(), version });
-  return version;
+  if (!currentVersion) {
+    // Première installation : rien n'est chargé, on peut écrire directement.
+    const version = unpackCrxToDir(crxBuffer, extDir).version;
+    writeMeta({ lastCheckedAt: Date.now(), version });
+    return version;
+  }
+
+  // Extension déjà chargée dans la session : ne jamais remplacer ses fichiers à chaud
+  // (l'ancien code supprimait le dossier en cours d'utilisation à chaque vérification hebdomadaire).
+  // Même version : rien à faire ; nouvelle version : préparée dans <id>.next pour le prochain démarrage.
+  const stagedDir = getStagedExtensionDir();
+  const staged = unpackCrxToDir(crxBuffer, stagedDir, { skipIfVersion: currentVersion });
+  if (!staged.replaced && fs.existsSync(stagedDir)) {
+    // Google redistribue la version en place (retour arrière) : une version préparée plus tôt
+    // ne doit pas être installée au prochain démarrage.
+    fs.rmSync(stagedDir, { recursive: true, force: true });
+  }
+  writeMeta({ lastCheckedAt: Date.now(), version: currentVersion });
+  return staged.version;
+}
+
+/** Installe la version préparée par une vérification précédente, avant le chargement. */
+function promoteStagedExtension(): void {
+  const staged = getStagedExtensionDir();
+  if (!fs.existsSync(path.join(staged, 'manifest.json'))) return;
+  const extDir = getExtensionDir();
+  if (fs.existsSync(extDir)) {
+    fs.rmSync(extDir, { recursive: true, force: true });
+  }
+  fs.renameSync(staged, extDir);
+  writeMeta({ ...readMeta(), version: readManifestVersion(extDir) });
 }
 
 export async function ensureAndLoadGoogleDocsOfflineExtension(
   ses: Session
 ): Promise<ExtensionLoadResult> {
   const extDir = getExtensionDir();
+  try {
+    promoteStagedExtension();
+  } catch (err) {
+    console.error(
+      '[mygdoc] Mise à jour préparée de l’extension non installée :',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
   const manifestExists = fs.existsSync(path.join(extDir, 'manifest.json'));
 
   if (!manifestExists) {
@@ -135,16 +176,23 @@ export async function ensureAndLoadGoogleDocsOfflineExtension(
 export async function checkForExtensionUpdateSilently(): Promise<{
   updated: boolean;
   version?: string;
+  /** Vrai si la nouvelle version ne sera active qu'au prochain démarrage. */
+  pendingRestart?: boolean;
+  error?: string;
 }> {
   try {
     const currentVersion = readManifestVersion(getExtensionDir());
     const newVersion = await downloadAndInstallExtension();
+    const updated = Boolean(newVersion && newVersion !== currentVersion);
     return {
-      updated: Boolean(newVersion && newVersion !== currentVersion),
+      updated,
       version: newVersion,
+      pendingRestart: updated && Boolean(currentVersion),
     };
-  } catch {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn('[mygdoc] Vérification de mise à jour de l’extension échouée :', message);
     writeMeta({ ...readMeta(), lastCheckedAt: Date.now() });
-    return { updated: false };
+    return { updated: false, error: message };
   }
 }

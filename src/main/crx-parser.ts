@@ -46,11 +46,16 @@ export function extractZipFromCrx(crxBuffer: Buffer): Buffer {
 /**
  * Décompresse une archive CRX3/CRX2 vers un répertoire cible.
  */
-export function unpackCrxToDir(crxBuffer: Buffer, targetDir: string): void {
+export function unpackCrxToDir(
+  crxBuffer: Buffer,
+  targetDir: string,
+  opts: { skipIfVersion?: string } = {}
+): { version?: string; replaced: boolean } {
   const zipBuffer = extractZipFromCrx(crxBuffer);
-  const tempDir = `${targetDir}.tmp-${Date.now()}`;
+  fs.mkdirSync(path.dirname(targetDir), { recursive: true });
+  // Nom imprévisible, créé atomiquement par mkdtemp (pas de collision ni de lien préparé).
+  const tempDir = fs.mkdtempSync(`${targetDir}.tmp-`);
 
-  fs.mkdirSync(tempDir, { recursive: true });
   try {
     const zip = new AdmZip(zipBuffer);
     zip.extractAllTo(tempDir, true);
@@ -59,11 +64,19 @@ export function unpackCrxToDir(crxBuffer: Buffer, targetDir: string): void {
     if (!fs.existsSync(manifestPath)) {
       throw new Error('manifest.json introuvable après extraction CRX');
     }
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as { version?: string };
+    const version = typeof manifest.version === 'string' ? manifest.version : undefined;
+
+    if (opts.skipIfVersion && version === opts.skipIfVersion) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      return { version, replaced: false };
+    }
 
     if (fs.existsSync(targetDir)) {
       fs.rmSync(targetDir, { recursive: true, force: true });
     }
     fs.renameSync(tempDir, targetDir);
+    return { version, replaced: true };
   } catch (err) {
     if (fs.existsSync(tempDir)) {
       fs.rmSync(tempDir, { recursive: true, force: true });

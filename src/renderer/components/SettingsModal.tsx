@@ -113,9 +113,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ state, onClose }) 
               onClick={async () => {
                 const res = await window.gdocsApi.checkExtensionUpdate();
                 setFeedback(
-                  res.updated
-                    ? `Extension mise à jour (v${res.version}).`
-                    : `Extension à jour (${res.version || 'OK'}).`
+                  res.error
+                    ? `Vérification impossible : ${res.error}`
+                    : res.updated
+                    ? res.pendingRestart
+                      ? `Extension v${res.version} téléchargée : active au prochain démarrage de MyGDoc.`
+                      : `Extension mise à jour (v${res.version}).`
+                    : `Extension à jour (${res.version ? `v${res.version}` : 'version inconnue'}).`
                 );
               }}
             >

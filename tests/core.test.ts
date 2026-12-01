@@ -227,3 +227,29 @@ test('FileMapper conserve un mappings.json corrompu au lieu de l’écraser', ()
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('unpackCrxToDir ne remplace pas un dossier quand la version est identique', () => {
+  const zip = new AdmZip();
+  zip.addFile('manifest.json', Buffer.from(JSON.stringify({ name: 'Offline', version: '2.0' })));
+  const crxHeader = Buffer.alloc(12);
+  crxHeader.write('Cr24', 0, 'ascii');
+  crxHeader.writeUInt32LE(3, 4);
+  crxHeader.writeUInt32LE(0, 8);
+  const crx = Buffer.concat([crxHeader, zip.toBuffer()]);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gdocs-crx-test-'));
+  const targetDir = path.join(tmpRoot, 'ext.next');
+  try {
+    const skipped = unpackCrxToDir(crx, targetDir, { skipIfVersion: '2.0' });
+    assert.deepEqual(skipped, { version: '2.0', replaced: false });
+    assert.equal(fs.existsSync(targetDir), false);
+    // Aucun dossier temporaire oublié.
+    assert.deepEqual(fs.readdirSync(tmpRoot), []);
+
+    const installed = unpackCrxToDir(crx, targetDir, { skipIfVersion: '1.9' });
+    assert.deepEqual(installed, { version: '2.0', replaced: true });
+    assert.equal(fs.existsSync(path.join(targetDir, 'manifest.json')), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
