@@ -34,6 +34,21 @@ export function buildGoogleChromeFullVersionList(chromeFullVersion?: string): st
   return `"Not:A-Brand";v="24.0.0.0", "Chromium";v="${full}", "Google Chrome";v="${full}"`;
 }
 
+/**
+ * Protocoles qu'un lien d'une page web peut faire ouvrir hors de MyGDoc (navigateur, client
+ * de courriel). Tout autre schéma (file:, smb:, gestionnaires d'applications…) est refusé :
+ * un document partagé ne doit pas pouvoir lancer une application locale.
+ */
+export function isSafeExternalUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  try {
+    const protocol = new URL(rawUrl).protocol;
+    return protocol === 'https:' || protocol === 'http:' || protocol === 'mailto:';
+  } catch {
+    return false;
+  }
+}
+
 export function isGoogleAuthUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl) return false;
   try {

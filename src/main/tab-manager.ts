@@ -13,6 +13,7 @@ import {
   buildCleanChromeUserAgent,
   getGoogleLoginUaMode,
   isGoogleAuthUrl,
+  isSafeExternalUrl,
 } from './session-config';
 
 const SIDEBAR_EXPANDED_WIDTH = 260;
@@ -244,9 +245,19 @@ export class TabManager {
           return { action: 'deny' };
         }
       } catch {
-        // URL invalide
+        // URL invalide : refusée ci-dessous.
       }
-      void shell.openExternal(url);
+      if (!isSafeExternalUrl(url)) {
+        console.warn('[mygdoc] Ouverture externe refusée (protocole non autorisé) :', url);
+        return { action: 'deny' };
+      }
+      shell.openExternal(url).catch((err) => {
+        console.warn(
+          '[mygdoc] Ouverture externe impossible :',
+          url,
+          err instanceof Error ? err.message : String(err)
+        );
+      });
       return { action: 'deny' };
     });
   }

@@ -409,6 +409,9 @@ window.addEventListener('DOMContentLoaded', () => {
 window.addEventListener(
   'keydown',
   (e: KeyboardEvent) => {
+    // Le monde isolé du preload voit aussi les événements synthétiques envoyés par le
+    // JavaScript de la page (dispatchEvent) : seule une vraie frappe déclenche un raccourci.
+    if (!e.isTrusted) return;
     const key = e.key.toLowerCase();
 
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 's') {

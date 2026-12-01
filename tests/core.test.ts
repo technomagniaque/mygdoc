@@ -253,3 +253,16 @@ test('unpackCrxToDir ne remplace pas un dossier quand la version est identique',
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('isSafeExternalUrl : seulement http, https et mailto', async () => {
+  const { isSafeExternalUrl } = await import('../src/main/ua-helpers');
+  assert.equal(isSafeExternalUrl('https://example.org/a'), true);
+  assert.equal(isSafeExternalUrl('http://example.org/a'), true);
+  assert.equal(isSafeExternalUrl('mailto:a@example.org'), true);
+  assert.equal(isSafeExternalUrl('file:///etc/passwd'), false);
+  assert.equal(isSafeExternalUrl('smb://serveur/partage'), false);
+  assert.equal(isSafeExternalUrl('vscode://file/etc/passwd'), false);
+  assert.equal(isSafeExternalUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeExternalUrl('pas une url'), false);
+  assert.equal(isSafeExternalUrl(undefined), false);
+});

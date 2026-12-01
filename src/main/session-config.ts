@@ -7,6 +7,7 @@ import {
   buildGoogleChromeFullVersionList,
   buildGoogleChromeSecChUa,
   isGoogleAuthUrl,
+  isSafeExternalUrl,
   isTrustedGoogleOrigin,
 } from './ua-helpers';
 
@@ -17,6 +18,7 @@ export {
   buildGoogleChromeFullVersionList,
   buildGoogleChromeSecChUa,
   isGoogleAuthUrl,
+  isSafeExternalUrl,
   isTrustedGoogleOrigin,
 };
 

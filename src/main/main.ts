@@ -91,6 +91,10 @@ async function bootstrap(): Promise<void> {
     },
   });
   win.contentView.addChildView(hostView);
+  // La vue hôte est la seule autorisée sur les canaux IPC d'administration : elle ne doit
+  // jamais quitter index.html (ni lien, ni glisser-déposer d'URL, ni fenêtre surgissante).
+  hostView.webContents.on('will-navigate', (event) => event.preventDefault());
+  hostView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   const extensionStatus = {
     loaded: extResult.loaded,
