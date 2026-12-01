@@ -89,6 +89,7 @@ test('inferExportFormat détecte les formats supportés', () => {
   assert.equal(inferExportFormat('/home/eti/notes.odt'), 'odt');
   assert.equal(inferExportFormat('/home/eti/notes.md'), 'md');
   assert.equal(inferExportFormat('/home/eti/notes.txt'), 'txt');
+  assert.equal(inferExportFormat('/home/eti/notes.rtf'), 'rtf');
 });
 
 test('buildGoogleChromeSecChUa et FullVersionList incluent Google Chrome de façon cohérente', () => {
@@ -192,4 +193,37 @@ test('isTrustedGoogleOrigin : HTTPS Google seulement, pas de faux sous-domaine',
   assert.equal(isTrustedGoogleOrigin('https://docs.google.com.evil.example/'), false);
   assert.equal(isTrustedGoogleOrigin('https://evilgoogle.com/'), false);
   assert.equal(isTrustedGoogleOrigin(undefined), false);
+});
+
+test('atomicReplaceFile garde les droits du fichier et conflictBackupPath garde l’extension', async () => {
+  const { atomicReplaceFile, conflictBackupPath } = await import('../src/main/drive-sync');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mygdoc-sync-test-'));
+  try {
+    const file = path.join(tmpDir, 'rapport.docx');
+    fs.writeFileSync(file, 'ancien');
+    fs.chmodSync(file, 0o640);
+    atomicReplaceFile(file, Buffer.from('nouveau'));
+    assert.equal(fs.readFileSync(file, 'utf8'), 'nouveau');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+    assert.deepEqual(fs.readdirSync(tmpDir), ['rapport.docx']);
+
+    const backup = conflictBackupPath(file, new Date('2026-12-01T03:04:05.678Z'));
+    assert.equal(backup, path.join(tmpDir, 'rapport.mygdoc-conflit-2026-12-01T03-04-05-678Z.docx'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FileMapper conserve un mappings.json corrompu au lieu de l’écraser', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gdocs-map-test-'));
+  const mapPath = path.join(tmpDir, 'mappings.json');
+  try {
+    fs.writeFileSync(mapPath, '[{ cassé');
+    const mapper = new FileMapper(mapPath);
+    assert.equal(mapper.getAll().length, 0);
+    const backups = fs.readdirSync(tmpDir).filter((f) => f.startsWith('mappings.json.corrompu-'));
+    assert.equal(backups.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

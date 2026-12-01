@@ -49,7 +49,7 @@ export interface CustomService {
   iconText: string;
 }
 
-export type ExportFormat = 'docx' | 'odt' | 'pdf' | 'txt' | 'md';
+export type ExportFormat = 'docx' | 'odt' | 'rtf' | 'pdf' | 'txt' | 'md';
 
 export interface FileMapping {
   localPath: string;

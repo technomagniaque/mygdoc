@@ -22,8 +22,10 @@ export function inferExportFormat(localPath: string): ExportFormat {
     case 'md':
     case 'markdown':
       return 'md';
-    case 'txt':
     case 'rtf':
+      // Exporter un .rtf en texte brut écrasait la mise en forme du fichier d'origine.
+      return 'rtf';
+    case 'txt':
     default:
       return 'txt';
   }
@@ -39,15 +41,27 @@ export class FileMapper {
   }
 
   load(): void {
-    if (!fs.existsSync(this.filePath)) {
-      this.mappings = [];
-      return;
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.filePath, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        this.mappings = [];
+        return;
+      }
+      throw err;
     }
     try {
-      const raw = fs.readFileSync(this.filePath, 'utf-8');
       const parsed = JSON.parse(raw);
-      this.mappings = Array.isArray(parsed) ? (parsed as FileMapping[]) : [];
-    } catch {
+      if (!Array.isArray(parsed)) throw new Error('le contenu n’est pas un tableau');
+      this.mappings = parsed as FileMapping[];
+    } catch (err) {
+      // Ne pas écraser silencieusement les associations à la prochaine sauvegarde.
+      const backup = `${this.filePath}.corrompu-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      fs.copyFileSync(this.filePath, backup);
+      console.error(
+        `[mygdoc] mappings.json invalide (${err instanceof Error ? err.message : String(err)}) ; copie conservée dans ${backup}.`
+      );
       this.mappings = [];
     }
   }

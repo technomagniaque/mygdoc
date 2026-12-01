@@ -1,7 +1,8 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { google, drive_v3 } from 'googleapis';
-import { GoogleAuthManager } from './google-auth';
+import type { GoogleAuthManager } from './google-auth';
 import { FileMapper, computeFileHash, inferExportFormat } from './file-mapper';
 import { ExportFormat, FileMapping } from '../shared/types';
 
@@ -22,9 +23,46 @@ const EXPORT_MIME_TYPES: Record<ExportFormat, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   odt: 'application/vnd.oasis.opendocument.text',
   pdf: 'application/pdf',
+  rtf: 'application/rtf',
   txt: 'text/plain',
   md: 'text/markdown',
 };
+
+/**
+ * Nom de la copie de sauvegarde faite avant d'écraser un fichier local modifié
+ * hors de MyGDoc (export forcé par Ctrl+S).
+ */
+export function conflictBackupPath(localPath: string, now = new Date()): string {
+  const ext = path.extname(localPath);
+  const stamp = now.toISOString().replace(/[:.]/g, '-');
+  return `${localPath.slice(0, localPath.length - ext.length)}.mygdoc-conflit-${stamp}${ext}`;
+}
+
+/**
+ * Remplace `targetPath` de façon atomique en gardant ses droits d'origine.
+ * Le fichier temporaire est créé en exclusif (`wx`) : jamais de suivi d'un lien
+ * symbolique préparé à l'avance sous le même nom.
+ */
+export function atomicReplaceFile(targetPath: string, data: Buffer): void {
+  let mode = 0o644;
+  try {
+    mode = fs.statSync(targetPath).mode & 0o7777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  const tmpPath = `${targetPath}.mygdoc-${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmpPath, 'wx', mode);
+  try {
+    fs.writeSync(fd, data);
+    fs.fsyncSync(fd);
+  } catch (err) {
+    fs.closeSync(fd);
+    fs.unlinkSync(tmpPath);
+    throw err;
+  }
+  fs.closeSync(fd);
+  fs.renameSync(tmpPath, targetPath);
+}
 
 export function isSupportedDocumentPath(filePath: string): boolean {
   const ext = path.extname(filePath).toLowerCase();
@@ -33,7 +71,10 @@ export function isSupportedDocumentPath(filePath: string): boolean {
 
 export class DriveSyncService {
   private timer: NodeJS.Timeout | null = null;
-  private syncing = false;
+  /** Opérations Drive en cours (import/export) : l'état « syncing » vaut activeOps > 0. */
+  private activeOps = 0;
+  /** Exports en cours par fichier : évite deux écritures concurrentes du même fichier local. */
+  private readonly exportsInFlight = new Set<string>();
   private lastSyncAt: string | undefined;
   private lastError: string | undefined;
   private onStatusChange?: () => void;
@@ -48,7 +89,7 @@ export class DriveSyncService {
 
   getSyncState() {
     return {
-      syncing: this.syncing,
+      syncing: this.activeOps > 0,
       lastSyncAt: this.lastSyncAt,
       lastError: this.lastError,
     };
@@ -102,7 +143,7 @@ export class DriveSyncService {
       return existing;
     }
 
-    this.syncing = true;
+    this.activeOps += 1;
     this.lastError = undefined;
     this.onStatusChange?.();
 
@@ -145,18 +186,27 @@ export class DriveSyncService {
       this.lastError = err instanceof Error ? err.message : String(err);
       throw err;
     } finally {
-      this.syncing = false;
+      this.activeOps -= 1;
       this.onStatusChange?.();
     }
   }
 
   async exportToLocal(googleFileId: string, force = false): Promise<boolean> {
     const mapping = this.fileMapper.findByGoogleFileId(googleFileId);
-    if (!mapping || !this.authManager.isConnected()) {
+    if (!mapping) return false;
+    if (!this.authManager.isConnected()) {
+      if (force) {
+        this.lastError = 'Export impossible : compte Google Drive non connecté (Paramètres > OAuth2).';
+        this.onStatusChange?.();
+      }
+      return false;
+    }
+    if (this.exportsInFlight.has(googleFileId)) {
       return false;
     }
 
-    this.syncing = true;
+    this.exportsInFlight.add(googleFileId);
+    this.activeOps += 1;
     this.lastError = undefined;
     this.onStatusChange?.();
 
@@ -172,6 +222,22 @@ export class DriveSyncService {
         return false;
       }
 
+      // Avant de télécharger l'export : le fichier local a-t-il été modifié hors de MyGDoc depuis la dernière synchro ?
+      // (lastSyncHash était calculé mais jamais comparé : l'export écrasait ces modifications.)
+      let backupNote: string | undefined;
+      if (fs.existsSync(mapping.localPath)) {
+        const localHash = computeFileHash(mapping.localPath);
+        if (localHash !== mapping.lastSyncHash) {
+          if (!force) {
+            this.lastError = `Conflit : ${path.basename(mapping.localPath)} a été modifié localement ; export automatique suspendu (Ctrl+S pour exporter en gardant une copie).`;
+            return false;
+          }
+          const backup = conflictBackupPath(mapping.localPath);
+          fs.copyFileSync(mapping.localPath, backup, fs.constants.COPYFILE_EXCL);
+          backupNote = `Modifications locales conservées dans ${path.basename(backup)}`;
+        }
+      }
+
       const exportMime = EXPORT_MIME_TYPES[mapping.autoExportFormat] || EXPORT_MIME_TYPES.docx;
       const exportRes = await drive.files.export(
         { fileId: googleFileId, mimeType: exportMime },
@@ -179,30 +245,31 @@ export class DriveSyncService {
       );
 
       const buffer = Buffer.from(exportRes.data as ArrayBuffer);
-      const tmpPath = `${mapping.localPath}.gdocs-tmp`;
-      fs.writeFileSync(tmpPath, buffer);
-      fs.renameSync(tmpPath, mapping.localPath);
+
+      atomicReplaceFile(mapping.localPath, buffer);
 
       this.fileMapper.upsert({
         ...mapping,
         title: meta.data.name || mapping.title,
-        lastSyncHash: computeFileHash(mapping.localPath),
+        lastSyncHash: crypto.createHash('sha256').update(buffer).digest('hex'),
         lastRemoteModifiedTime: remoteModified || new Date().toISOString(),
       });
 
       this.lastSyncAt = new Date().toISOString();
+      if (backupNote) this.lastError = backupNote;
       return true;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
       return false;
     } finally {
-      this.syncing = false;
+      this.exportsInFlight.delete(googleFileId);
+      this.activeOps -= 1;
       this.onStatusChange?.();
     }
   }
 
   async syncAllActiveMappings(activeFileIds: string[]): Promise<void> {
-    if (this.syncing || !this.authManager.isConnected()) return;
+    if (this.activeOps > 0 || !this.authManager.isConnected()) return;
     for (const fileId of activeFileIds) {
       await this.exportToLocal(fileId, false);
     }
