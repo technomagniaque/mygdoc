@@ -53,6 +53,8 @@ export function isTrustedGoogleOrigin(originUrl: string | undefined): boolean {
   if (originUrl.startsWith('chrome-extension://')) return true;
   try {
     const parsed = new URL(originUrl);
+    // Permissions (presse-papiers, notifications…) seulement en HTTPS.
+    if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
     return (
       host === 'google.com' ||

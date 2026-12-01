@@ -11,6 +11,7 @@ import {
   buildGoogleChromeFullVersionList,
   buildGoogleChromeSecChUa,
   isGoogleAuthUrl,
+  isTrustedGoogleOrigin,
 } from '../src/main/ua-helpers';
 
 test('extractZipFromCrx extrait correctement le ZIP d’une archive CRX3', () => {
@@ -182,4 +183,13 @@ test('SettingsStore : fichier corrompu conservé, services non http(s) refusés'
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('isTrustedGoogleOrigin : HTTPS Google seulement, pas de faux sous-domaine', () => {
+  assert.equal(isTrustedGoogleOrigin('https://docs.google.com/document/d/1'), true);
+  assert.equal(isTrustedGoogleOrigin('https://lh3.googleusercontent.com/x'), true);
+  assert.equal(isTrustedGoogleOrigin('http://docs.google.com/'), false);
+  assert.equal(isTrustedGoogleOrigin('https://docs.google.com.evil.example/'), false);
+  assert.equal(isTrustedGoogleOrigin('https://evilgoogle.com/'), false);
+  assert.equal(isTrustedGoogleOrigin(undefined), false);
 });

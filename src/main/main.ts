@@ -157,6 +157,7 @@ async function bootstrap(): Promise<void> {
 
   appCtx = {
     win,
+    hostWebContentsId: hostView.webContents.id,
     tabManager,
     settingsStore,
     authManager,

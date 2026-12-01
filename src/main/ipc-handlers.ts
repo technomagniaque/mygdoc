@@ -1,4 +1,4 @@
-import { BaseWindow, dialog, ipcMain, net } from 'electron';
+import { BaseWindow, IpcMainEvent, IpcMainInvokeEvent, dialog, ipcMain, net } from 'electron';
 import {
   AppStateSnapshot,
   CustomService,
@@ -15,10 +15,12 @@ import { GoogleAuthManager } from './google-auth';
 import { DriveSyncService } from './drive-sync';
 import { FileMapper } from './file-mapper';
 import { checkForExtensionUpdateSilently } from './extension-manager';
-import { MyGDocRemoteBridge } from './remote-bridge';
+import { MyGDocRemoteBridge, isAllowedRemoteUrl } from './remote-bridge';
 
 export interface AppContext {
   win: BaseWindow;
+  /** webContents.id de la vue hôte (barre latérale React) : seule autorisée sur les canaux d'administration. */
+  hostWebContentsId: number;
   tabManager: TabManager;
   settingsStore: SettingsStore;
   authManager: GoogleAuthManager;
@@ -60,77 +62,114 @@ export function buildStateSnapshot(ctx: AppContext): AppStateSnapshot {
   };
 }
 
-export function registerIpcHandlers(ctx: AppContext): void {
-  ipcMain.handle(IPC_CHANNELS.STATE_GET, () => buildStateSnapshot(ctx));
+type Handler = (event: IpcMainInvokeEvent, ...args: any[]) => unknown;
 
-  ipcMain.handle(
+/**
+ * Défense en profondeur : chaque canal déclare qui peut l'appeler.
+ * - 'host' : uniquement la vue hôte (paramètres, OAuth, pont, services…) ;
+ * - 'tab'  : la vue hôte ou un onglet géré (raccourcis clavier du preload gdocs).
+ * Un renderer compromis (onglet web) ne peut donc pas enregistrer d'identifiants OAuth,
+ * activer le pont ni autoriser chrome_evaluate.
+ */
+function senderAllowed(ctx: AppContext, event: IpcMainEvent | IpcMainInvokeEvent, scope: 'host' | 'tab'): boolean {
+  if (event.sender.id === ctx.hostWebContentsId) return true;
+  return scope === 'tab' && ctx.tabManager.isManagedWebContents(event.sender);
+}
+
+function guard(ctx: AppContext, channel: string, scope: 'host' | 'tab', handler: Handler): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!senderAllowed(ctx, event, scope)) {
+      throw new Error(`Canal IPC ${channel} refusé pour ce renderer (${event.senderFrame?.url || 'inconnu'}).`);
+    }
+    return handler(event, ...args);
+  });
+}
+
+export function registerIpcHandlers(ctx: AppContext): void {
+  guard(ctx, IPC_CHANNELS.STATE_GET, 'host', () => buildStateSnapshot(ctx));
+
+  guard(
+    ctx,
     IPC_CHANNELS.TAB_CREATE,
+    'tab',
     (_e, opts: { url: string; title: string; kind: ServiceKind }) => {
-      ctx.tabManager.createTab({ ...opts, activate: true });
+      if (!opts || !isAllowedRemoteUrl(String(opts.url))) {
+        throw new Error(`URL d'onglet refusée (http/https uniquement) : ${String(opts?.url)}`);
+      }
+      ctx.tabManager.createTab({
+        url: opts.url,
+        title: String(opts.title || opts.url),
+        kind: opts.kind,
+        activate: true,
+      });
     }
   );
 
-  ipcMain.handle(IPC_CHANNELS.TAB_ACTIVATE, (_e, tabId: string) => {
+  guard(ctx, IPC_CHANNELS.TAB_ACTIVATE, 'host', (_e, tabId: string) => {
     ctx.tabManager.activateTab(tabId);
   });
 
-  ipcMain.handle(IPC_CHANNELS.TAB_CLOSE, (_e, tabId?: string) => {
+  guard(ctx, IPC_CHANNELS.TAB_CLOSE, 'tab', (_e, tabId?: string) => {
     ctx.tabManager.closeTab(tabId);
   });
 
-  ipcMain.handle(IPC_CHANNELS.TAB_NEXT, () => {
+  guard(ctx, IPC_CHANNELS.TAB_NEXT, 'tab', () => {
     ctx.tabManager.activateNextTab();
   });
 
-  ipcMain.handle(IPC_CHANNELS.TAB_RELOAD, (_e, tabId?: string) => {
+  guard(ctx, IPC_CHANNELS.TAB_RELOAD, 'host', (_e, tabId?: string) => {
     ctx.tabManager.reloadTab(tabId);
   });
 
-  ipcMain.handle(IPC_CHANNELS.TAB_GO_BACK, () => {
+  guard(ctx, IPC_CHANNELS.TAB_GO_BACK, 'host', () => {
     ctx.tabManager.goBackActive();
   });
 
-  ipcMain.handle(IPC_CHANNELS.TAB_GO_FORWARD, () => {
+  guard(ctx, IPC_CHANNELS.TAB_GO_FORWARD, 'host', () => {
     ctx.tabManager.goForwardActive();
   });
 
-  ipcMain.handle(IPC_CHANNELS.SIDEBAR_TOGGLE, () => {
+  guard(ctx, IPC_CHANNELS.SIDEBAR_TOGGLE, 'host', () => {
     const next = !ctx.tabManager.getSidebarCollapsed();
     ctx.tabManager.setSidebarCollapsed(next);
     ctx.settingsStore.setSidebarCollapsed(next);
   });
 
-  ipcMain.handle(
+  guard(
+    ctx,
     IPC_CHANNELS.DARKMODE_UPDATE,
+    'host',
     (_e, tabId: string, config: Partial<DarkModeConfig>) => {
       ctx.tabManager.updateDarkMode(tabId, config);
     }
   );
 
-  ipcMain.handle(IPC_CHANNELS.DARKMODE_TOGGLE_ACTIVE, () => {
+  guard(ctx, IPC_CHANNELS.DARKMODE_TOGGLE_ACTIVE, 'tab', () => {
     ctx.tabManager.toggleDarkModeActive();
   });
 
-  ipcMain.handle(
+  guard(
+    ctx,
     IPC_CHANNELS.SERVICE_ADD_CUSTOM,
+    'host',
     (_e, service: Omit<CustomService, 'id'>) => {
       ctx.settingsStore.addCustomService(service);
       ctx.broadcastState();
     }
   );
 
-  ipcMain.handle(IPC_CHANNELS.SERVICE_REMOVE_CUSTOM, (_e, serviceId: string) => {
+  guard(ctx, IPC_CHANNELS.SERVICE_REMOVE_CUSTOM, 'host', (_e, serviceId: string) => {
     ctx.settingsStore.removeCustomService(serviceId);
     ctx.broadcastState();
   });
 
-  ipcMain.handle(IPC_CHANNELS.SYNC_FORCE_EXPORT, async () => {
+  guard(ctx, IPC_CHANNELS.SYNC_FORCE_EXPORT, 'tab', async () => {
     const active = ctx.tabManager.getActiveTab();
     if (!active?.googleFileId) return false;
     return ctx.driveSync.exportToLocal(active.googleFileId, true);
   });
 
-  ipcMain.handle(IPC_CHANNELS.SYNC_IMPORT_DIALOG, async () => {
+  guard(ctx, IPC_CHANNELS.SYNC_IMPORT_DIALOG, 'host', async () => {
     const result = await dialog.showOpenDialog(ctx.win, {
       title: 'Importer un document local vers Google Docs',
       properties: ['openFile'],
@@ -147,15 +186,17 @@ export function registerIpcHandlers(ctx: AppContext): void {
     }
   });
 
-  ipcMain.handle(
+  guard(
+    ctx,
     IPC_CHANNELS.OAUTH_SAVE_CREDENTIALS,
+    'host',
     (_e, creds: OAuthCredentialsInput) => {
       ctx.authManager.saveClientCredentials(creds);
       ctx.broadcastState();
     }
   );
 
-  ipcMain.handle(IPC_CHANNELS.OAUTH_CONNECT, async () => {
+  guard(ctx, IPC_CHANNELS.OAUTH_CONNECT, 'host', async () => {
     try {
       await ctx.authManager.startInteractiveLogin();
       ctx.broadcastState();
@@ -168,12 +209,12 @@ export function registerIpcHandlers(ctx: AppContext): void {
     }
   });
 
-  ipcMain.handle(IPC_CHANNELS.OAUTH_DISCONNECT, () => {
+  guard(ctx, IPC_CHANNELS.OAUTH_DISCONNECT, 'host', () => {
     ctx.authManager.disconnect();
     ctx.broadcastState();
   });
 
-  ipcMain.handle(IPC_CHANNELS.EXTENSION_CHECK_UPDATE, async () => {
+  guard(ctx, IPC_CHANNELS.EXTENSION_CHECK_UPDATE, 'host', async () => {
     const res = await checkForExtensionUpdateSilently();
     if (res.version) {
       ctx.extensionStatus.version = res.version;
@@ -182,23 +223,23 @@ export function registerIpcHandlers(ctx: AppContext): void {
     return res;
   });
 
-  ipcMain.handle(IPC_CHANNELS.APP_SET_MODAL_OPEN, (_e, open: boolean) => {
+  guard(ctx, IPC_CHANNELS.APP_SET_MODAL_OPEN, 'host', (_e, open: boolean) => {
     ctx.tabManager.setModalOpen(open);
   });
 
-  ipcMain.handle(IPC_CHANNELS.REMOTE_BRIDGE_SET_ENABLED, async (_e, enabled: boolean) => {
+  guard(ctx, IPC_CHANNELS.REMOTE_BRIDGE_SET_ENABLED, 'host', async (_e, enabled: boolean) => {
     ctx.settingsStore.setRemoteBridgeEnabled(enabled);
     await ctx.remoteBridge.setEnabled(enabled);
     ctx.broadcastState();
   });
 
-  ipcMain.handle(IPC_CHANNELS.REMOTE_BRIDGE_SET_PAUSED, (_e, paused: boolean) => {
+  guard(ctx, IPC_CHANNELS.REMOTE_BRIDGE_SET_PAUSED, 'host', (_e, paused: boolean) => {
     ctx.settingsStore.setRemoteBridgePaused(paused);
     ctx.remoteBridge.setPaused(paused);
     ctx.broadcastState();
   });
 
-  ipcMain.handle(IPC_CHANNELS.REMOTE_BRIDGE_SET_ALLOW_EVALUATE, (_e, allow: boolean) => {
+  guard(ctx, IPC_CHANNELS.REMOTE_BRIDGE_SET_ALLOW_EVALUATE, 'host', (_e, allow: boolean) => {
     const value = allow === true;
     ctx.settingsStore.setRemoteBridgeAllowEvaluate(value);
     ctx.remoteBridge.setAllowEvaluate(value);
@@ -206,11 +247,17 @@ export function registerIpcHandlers(ctx: AppContext): void {
   });
 
   ipcMain.on(IPC_CHANNELS.AUTH_GET_LOGIN_UA_MODE, (event) => {
+    if (!senderAllowed(ctx, event, 'tab')) {
+      event.returnValue = 'chrome-coherent';
+      return;
+    }
     event.returnValue = getGoogleLoginUaMode();
   });
 
-  ipcMain.handle(
+  guard(
+    ctx,
     IPC_CHANNELS.AUTH_SET_LOGIN_UA_MODE,
+    'host',
     (_e, mode: GoogleLoginUaMode, retryDriveLogin = false) => {
       ctx.settingsStore.setLoginUaMode(mode);
       setGoogleLoginUaMode(mode);

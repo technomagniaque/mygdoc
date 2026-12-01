@@ -111,6 +111,11 @@ export class TabManager {
     return found.consoleLogs.slice(-Math.max(1, limit));
   }
 
+  /** Vrai si ce WebContents est celui d'un onglet géré (preload gdocs). */
+  isManagedWebContents(wc: WebContents): boolean {
+    return this.tabs.some((t) => t.view.webContents.id === wc.id);
+  }
+
   getActiveGoogleFileIds(): string[] {
     const ids = new Set<string>();
     for (const t of this.tabs) {
