@@ -33,6 +33,14 @@ export function getOAuthCredentialsFilePath(): string {
   return path.join(getConfigDir(), 'oauth-credentials.json');
 }
 
+/**
+ * Fichier de session du pont distant (port + jeton aléatoire, 0600), recréé à chaque
+ * démarrage du pont et retiré à son arrêt. Le client local (agy-brave-bridge) le lit.
+ */
+export function getRemoteBridgeSessionFilePath(): string {
+  return path.join(getConfigDir(), 'remote-bridge.json');
+}
+
 export function getOAuthTokenFilePath(): string {
   ensureDir(getConfigDir());
   return path.join(getConfigDir(), 'oauth-tokens.enc');

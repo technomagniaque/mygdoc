@@ -114,3 +114,72 @@ test('isGoogleAuthUrl détecte uniquement les hôtes d’authentification Google
   assert.equal(isGoogleAuthUrl('https://docs.google.com/document/d/123/edit'), false);
   assert.equal(isGoogleAuthUrl('not-a-url'), false);
 });
+
+test('SettingsStore : pont et chrome_evaluate désactivés par défaut, ancien format migré', async () => {
+  const { SettingsStore, SETTINGS_VERSION } = await import('../src/main/settings-store');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mygdoc-settings-test-'));
+  const file = path.join(tmpDir, 'settings.json');
+  try {
+    const fresh = new SettingsStore(file).get();
+    assert.equal(fresh.remoteBridgeEnabled, false);
+    assert.equal(fresh.remoteBridgeAllowEvaluate, false);
+
+    // Format 1 : remoteBridgeEnabled=true était l'ancien défaut enregistré à chaque sauvegarde.
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ remoteBridgeEnabled: true, sidebarCollapsed: true, customServices: [] })
+    );
+    const migrated = new SettingsStore(file).get();
+    assert.equal(migrated.remoteBridgeEnabled, false);
+    assert.equal(migrated.sidebarCollapsed, true);
+    assert.equal(migrated.settingsVersion, SETTINGS_VERSION);
+
+    // Format 2 : le choix explicite de l'utilisateur est respecté et persisté.
+    const store = new SettingsStore(file);
+    store.setRemoteBridgeEnabled(true);
+    store.setRemoteBridgeAllowEvaluate(true);
+    const reloaded = new SettingsStore(file).get();
+    assert.equal(reloaded.remoteBridgeEnabled, true);
+    assert.equal(reloaded.remoteBridgeAllowEvaluate, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SettingsStore : fichier corrompu conservé, services non http(s) refusés', async () => {
+  const { SettingsStore } = await import('../src/main/settings-store');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mygdoc-settings-test-'));
+  const file = path.join(tmpDir, 'settings.json');
+  try {
+    fs.writeFileSync(file, '{ pas du json');
+    const store = new SettingsStore(file);
+    assert.equal(store.get().remoteBridgeEnabled, false);
+    const backups = fs.readdirSync(tmpDir).filter((f) => f.startsWith('settings.json.corrompu-'));
+    assert.equal(backups.length, 1);
+    assert.equal(fs.readFileSync(path.join(tmpDir, backups[0]), 'utf8'), '{ pas du json');
+
+    assert.throws(
+      () => store.addCustomService({ name: 'x', url: 'javascript:alert(1)', iconText: '' }),
+      /http\/https/
+    );
+    assert.throws(
+      () => store.addCustomService({ name: 'x', url: 'file:///etc/passwd', iconText: '' }),
+      /http\/https/
+    );
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        settingsVersion: 2,
+        customServices: [
+          { id: 'a', name: 'ok', url: 'https://example.org', iconText: 'A' },
+          { id: 'b', name: 'ko', url: 'file:///etc/passwd', iconText: 'B' },
+        ],
+      })
+    );
+    const services = new SettingsStore(file).get().customServices;
+    assert.deepEqual(services.map((s) => s.id), ['a']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

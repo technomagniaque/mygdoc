@@ -12,6 +12,7 @@ import { TabManager } from './tab-manager';
 import { MyGDocRemoteBridge } from './remote-bridge';
 import { createElectronBridgeAdapter } from './remote-bridge-electron';
 import { AppContext, buildStateSnapshot, registerIpcHandlers } from './ipc-handlers';
+import { getRemoteBridgeSessionFilePath } from './app-paths';
 
 // Flags Wayland & X11 pour KDE Plasma 6
 app.commandLine.appendSwitch('enable-features', 'UseOzonePlatform,WaylandWindowDecorations');
@@ -111,6 +112,8 @@ async function bootstrap(): Promise<void> {
     adapter: createElectronBridgeAdapter(tabManager),
     enabled: initialSettings.remoteBridgeEnabled,
     paused: initialSettings.remoteBridgePaused,
+    allowEvaluate: initialSettings.remoteBridgeAllowEvaluate,
+    sessionFilePath: getRemoteBridgeSessionFilePath(),
     onStatusChange: broadcastState,
   });
 

@@ -1,4 +1,7 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as path from 'node:path';
 import type { RemoteBridgeStatus, ServiceKind, TabItem } from '../shared/types';
 import {
   buildClickScript,
@@ -14,8 +17,55 @@ import {
 
 const HOST = '127.0.0.1';
 const DEFAULT_PORT = 17381;
+const PORT_SCAN_RANGE = 9;
 const MAX_BODY_BYTES = 1024 * 1024;
 const ALLOWED_WHEN_PAUSED = new Set(['chrome_status', 'chrome_list_tabs']);
+/** En-tête HTTP dédié qui porte le jeton de session du pont. */
+export const BRIDGE_TOKEN_HEADER = 'x-mygdoc-token';
+/** Délai par défaut d'un executeJavaScript lancé par le pont. */
+export const DEFAULT_SCRIPT_TIMEOUT_MS = 12_000;
+const WAIT_FOR_MAX_MS = 30_000;
+
+/** Contenu du fichier de session (0600) lu par le client local. */
+export interface BridgeSessionFile {
+  target: 'mygdoc';
+  port: number;
+  token: string;
+  header: string;
+  pid: number;
+  startedAt: string;
+}
+
+function clampNumber(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+/** Comparaison en temps constant (les deux côtés sont ramenés à un condensat de même longueur). */
+export function tokensMatch(provided: string | undefined, expected: string): boolean {
+  if (typeof provided !== 'string' || !provided || !expected) return false;
+  const a = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Écrit le fichier de session de façon atomique, en 0600 dès sa création
+ * (pas de fenêtre où le jeton serait lisible par un autre compte).
+ */
+export function writeSessionFile(filePath: string, data: BridgeSessionFile): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmpPath, 'wx', 0o600);
+  try {
+    fs.writeSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmpPath, filePath);
+}
 
 export interface BridgeTabSummary {
   id: string;
@@ -43,7 +93,11 @@ export interface BridgeTabAdapter {
     tabId: string | undefined,
     action: 'activate' | 'close' | 'reload' | 'go_back' | 'go_forward'
   ) => Promise<BridgeTabSummary>;
-  executeScript: <T = unknown>(tabId: string | undefined, script: string) => Promise<T>;
+  executeScript: <T = unknown>(
+    tabId: string | undefined,
+    script: string,
+    timeoutMs?: number
+  ) => Promise<T>;
   captureScreenshot: (
     tabId: string | undefined,
     format: 'png' | 'jpeg'
@@ -79,8 +133,17 @@ export function isAllowedRemoteUrl(rawUrl: string): boolean {
 export interface RemoteBridgeOptions {
   adapter: BridgeTabAdapter;
   basePort?: number;
+  /** Désactivé par défaut : il faut passer `true` explicitement. */
   enabled?: boolean;
   paused?: boolean;
+  /** chrome_evaluate (JavaScript arbitraire) : refusé sauf `true` explicite. */
+  allowEvaluate?: boolean;
+  /**
+   * Fichier de session 0600 (port + jeton) lu par le client local.
+   * `null` : ne rien écrire (tests). Par défaut : aucun fichier non plus,
+   * main.ts passe le chemin XDG.
+   */
+  sessionFilePath?: string | null;
   onStatusChange?: () => void;
 }
 
@@ -92,6 +155,9 @@ export class MyGDocRemoteBridge {
   private listeningPort: number | null = null;
   private enabled: boolean;
   private paused: boolean;
+  private allowEvaluate: boolean;
+  private readonly sessionFilePath: string | null;
+  private token = '';
   private controlledTabId: string | null = null;
   private lastAction?: string;
   private lastActionAt?: string;
@@ -100,8 +166,10 @@ export class MyGDocRemoteBridge {
   constructor(opts: RemoteBridgeOptions) {
     this.adapter = opts.adapter;
     this.basePort = opts.basePort || Number(process.env.MYGDOC_BRIDGE_PORT || DEFAULT_PORT);
-    this.enabled = opts.enabled !== false;
+    this.enabled = opts.enabled === true;
     this.paused = Boolean(opts.paused);
+    this.allowEvaluate = opts.allowEvaluate === true;
+    this.sessionFilePath = opts.sessionFilePath ?? null;
     this.onStatusChange = opts.onStatusChange;
   }
 
@@ -109,6 +177,7 @@ export class MyGDocRemoteBridge {
     return {
       enabled: this.enabled,
       paused: this.paused,
+      allowEvaluate: this.allowEvaluate,
       listening: Boolean(this.server && this.listeningPort !== null),
       port: this.listeningPort,
       lastAction: this.lastAction,
@@ -127,6 +196,16 @@ export class MyGDocRemoteBridge {
     this.onStatusChange?.();
   }
 
+  setAllowEvaluate(allow: boolean): void {
+    this.allowEvaluate = allow;
+    this.recordAction(allow ? 'chrome_evaluate autorisé' : 'chrome_evaluate interdit');
+  }
+
+  /** Jeton de la session en cours (vide si le pont n'écoute pas). Pour les tests. */
+  getSessionToken(): string {
+    return this.token;
+  }
+
   setPaused(paused: boolean): void {
     this.paused = paused;
     this.recordAction(paused ? 'Contrôle mis en pause' : 'Contrôle réactivé');
@@ -143,11 +222,33 @@ export class MyGDocRemoteBridge {
     if (!this.enabled || this.server) return;
 
     this.lastError = undefined;
-    for (let offset = 0; offset < 9; offset += 1) {
+    for (let offset = 0; offset < PORT_SCAN_RANGE; offset += 1) {
       const candidatePort = this.basePort + offset;
       try {
+        // Nouveau jeton à chaque démarrage : un ancien fichier de session devient inutilisable.
+        this.token = crypto.randomBytes(32).toString('base64url');
         await this.listenOnPort(candidatePort);
         this.listeningPort = candidatePort;
+        if (this.sessionFilePath) {
+          try {
+            writeSessionFile(this.sessionFilePath, {
+              target: 'mygdoc',
+              port: candidatePort,
+              token: this.token,
+              header: BRIDGE_TOKEN_HEADER,
+              pid: process.pid,
+              startedAt: new Date().toISOString(),
+            });
+          } catch (err) {
+            // Sans fichier de session, aucun client légitime ne peut s'authentifier :
+            // on n'écoute pas pour rien et on signale l'erreur.
+            this.lastError = `Fichier de session du pont impossible à écrire (${this.sessionFilePath}) : ${
+              err instanceof Error ? err.message : String(err)
+            }`;
+            await this.stop();
+            return;
+          }
+        }
         this.onStatusChange?.();
         return;
       } catch (err) {
@@ -160,7 +261,8 @@ export class MyGDocRemoteBridge {
       }
     }
 
-    this.lastError = `Aucun port libre trouvé (${this.basePort}-${this.basePort + 8})`;
+    this.token = '';
+    this.lastError = `Aucun port libre trouvé (${this.basePort}-${this.basePort + PORT_SCAN_RANGE - 1})`;
     this.onStatusChange?.();
   }
 
@@ -169,10 +271,27 @@ export class MyGDocRemoteBridge {
     const srv = this.server;
     this.server = null;
     this.listeningPort = null;
+    this.token = '';
+    this.removeSessionFile();
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
+      // Sans cela, close() attend la fin des connexions keep-alive des clients.
+      srv.closeAllConnections();
     });
     this.onStatusChange?.();
+  }
+
+  private removeSessionFile(): void {
+    if (!this.sessionFilePath) return;
+    try {
+      fs.unlinkSync(this.sessionFilePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        this.lastError = `Fichier de session du pont non retiré (${this.sessionFilePath}) : ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+      }
+    }
   }
 
   private listenOnPort(port: number): Promise<void> {
@@ -276,22 +395,28 @@ export class MyGDocRemoteBridge {
             newTab: params.newTab !== false,
             active: params.active !== false,
             waitForLoad: params.waitForLoad !== false,
-            timeoutMs: Number(params.timeoutMs || 15000),
+            timeoutMs: clampNumber(params.timeoutMs, 15_000, 500, 60_000),
           });
           this.controlledTabId = opened.id;
           let snapshot: unknown = null;
+          let snapshotError: string | undefined;
           if (params.includeSnapshot !== false) {
             try {
               snapshot = await this.adapter.executeScript(
                 opened.id,
                 buildReadPageScript({ maxElements: 150 })
               );
-            } catch {
-              // Ignorer si la page est encore en cours d'initialisation
+            } catch (err) {
+              // La page peut être encore en cours d'initialisation : l'URL est bien ouverte,
+              // mais on dit au client pourquoi l'instantané manque au lieu de renvoyer null en silence.
+              snapshotError = err instanceof Error ? err.message : String(err);
             }
           }
           this.recordAction(`chrome_open_url: ${rawUrl}`);
-          return { ok: true, result: { ...opened, tabId: opened.id, snapshot } };
+          return {
+            ok: true,
+            result: { ...opened, tabId: opened.id, snapshot, ...(snapshotError ? { snapshotError } : {}) },
+          };
         }
 
         case 'chrome_read_page': {
@@ -423,9 +548,13 @@ export class MyGDocRemoteBridge {
         }
 
         case 'chrome_wait_for': {
+          // Le script attend au plus timeoutMs (borné à 30 s) : le délai de l'exécution
+          // doit être plus long, sinon executeJavaScript échoue avant le script (bogue : 12 s fixes).
+          const waitMs = clampNumber(params.timeoutMs, 10_000, 100, WAIT_FOR_MAX_MS);
           const waitRes = await this.adapter.executeScript<Record<string, unknown>>(
             targetTabId,
-            buildWaitForScript(params)
+            buildWaitForScript({ ...params, timeoutMs: waitMs }),
+            waitMs + 2_000
           );
           return { ok: true, result: { tabId: targetTabId, ...waitRes } };
         }
@@ -444,6 +573,13 @@ export class MyGDocRemoteBridge {
         }
 
         case 'chrome_evaluate': {
+          if (!this.allowEvaluate) {
+            return {
+              ok: false,
+              error:
+                "chrome_evaluate est désactivé dans MyGDoc (JavaScript arbitraire dans la session Google). Activez « Autoriser chrome_evaluate » dans les Paramètres si vous en avez vraiment besoin.",
+            };
+          }
           const expression = String(params.expression || params.script || '');
           if (!expression) return { ok: false, error: 'Le paramètre "expression" est requis.' };
           const value = await this.adapter.executeScript(targetTabId, expression);
@@ -505,75 +641,137 @@ export class MyGDocRemoteBridge {
     }
   }
 
+  /**
+   * Contrôles communs à toutes les routes. Renvoie un code HTTP et un message
+   * si la requête doit être refusée, sinon null.
+   *
+   * - Host doit valoir exactement 127.0.0.1:<port> (bloque le DNS rebinding).
+   * - Aucun en-tête Origin ni Sec-Fetch-Site (envoyés par tout navigateur, jamais par
+   *   un client local Node/curl) : une page web ne peut pas joindre le pont.
+   */
+  private rejectUntrustedRequest(req: http.IncomingMessage): { status: number; error: string } | null {
+    const expectedHost = `${HOST}:${this.listeningPort}`;
+    if (req.headers.host !== expectedHost) {
+      return { status: 403, error: `Hôte refusé (attendu : ${expectedHost}).` };
+    }
+    if (req.headers.origin !== undefined) {
+      return { status: 403, error: 'Requête de navigateur refusée (en-tête Origin présent).' };
+    }
+    if (req.headers['sec-fetch-site'] !== undefined) {
+      return { status: 403, error: 'Requête de navigateur refusée (en-tête Sec-Fetch-Site présent).' };
+    }
+    return null;
+  }
+
   private async handleHttpRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse
   ): Promise<void> {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const sendJson = (status: number, payload: unknown) => {
+      res.statusCode = status;
+      res.end(JSON.stringify(payload));
+    };
+
+    const rejected = this.rejectUntrustedRequest(req);
+    if (rejected) {
+      // Ne pas lire le corps d'une requête refusée.
+      res.setHeader('Connection', 'close');
+      sendJson(rejected.status, { ok: false, error: rejected.error });
+      return;
+    }
 
     if (req.method === 'GET' && req.url === '/health') {
-      const tabs = this.listTabSummaries();
-      res.end(
-        JSON.stringify({
-          ok: true,
-          target: 'mygdoc',
-          app: 'mygdoc',
-          version: this.adapter.getAppVersion(),
-          port: this.listeningPort,
-          enabled: this.enabled,
-          paused: this.paused,
-          tabCount: tabs.length,
-          activeTabId: this.adapter.getActiveTabId(),
-        })
-      );
+      // Route non authentifiée : seulement de quoi reconnaître l'application,
+      // aucune information sur les onglets ouverts.
+      sendJson(200, {
+        ok: true,
+        target: 'mygdoc',
+        app: 'mygdoc',
+        version: this.adapter.getAppVersion(),
+        port: this.listeningPort,
+        enabled: this.enabled,
+        paused: this.paused,
+        authHeader: BRIDGE_TOKEN_HEADER,
+      });
       return;
     }
 
     if (req.method === 'POST' && req.url === '/rpc') {
+      const contentType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (contentType !== 'application/json') {
+        res.setHeader('Connection', 'close');
+        sendJson(415, { ok: false, error: 'Content-Type: application/json requis.' });
+        return;
+      }
+
+      const providedToken = req.headers[BRIDGE_TOKEN_HEADER];
+      if (!tokensMatch(typeof providedToken === 'string' ? providedToken : undefined, this.token)) {
+        res.setHeader('Connection', 'close');
+        sendJson(401, {
+          ok: false,
+          error: `Jeton de session absent ou invalide (en-tête ${BRIDGE_TOKEN_HEADER}, voir le fichier de session de MyGDoc).`,
+        });
+        return;
+      }
+
+      let parsed: { method?: unknown; params?: unknown };
       try {
         const rawBody = await readJsonBody(req);
-        const parsed = JSON.parse(rawBody || '{}') as {
-          method?: string;
-          params?: Record<string, unknown>;
-        };
-        if (!parsed.method) {
-          res.statusCode = 400;
-          res.end(JSON.stringify({ ok: false, error: 'Missing method' }));
-          return;
-        }
-        const rpcRes = await this.handleRpc(parsed.method, parsed.params || {});
-        res.end(JSON.stringify(rpcRes));
+        parsed = JSON.parse(rawBody || '{}') as { method?: unknown; params?: unknown };
       } catch (err) {
-        res.statusCode = 400;
-        res.end(
-          JSON.stringify({
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        return;
       }
+      if (typeof parsed?.method !== 'string' || !parsed.method) {
+        sendJson(400, { ok: false, error: 'Missing method' });
+        return;
+      }
+      const params =
+        parsed.params && typeof parsed.params === 'object' && !Array.isArray(parsed.params)
+          ? (parsed.params as Record<string, unknown>)
+          : {};
+      const rpcRes = await this.handleRpc(parsed.method, params);
+      sendJson(200, rpcRes);
       return;
     }
 
-    res.statusCode = 404;
-    res.end(JSON.stringify({ ok: false, error: 'Not found' }));
+    sendJson(404, { ok: false, error: 'Not found' });
   }
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+      reject(new Error('Payload RPC trop volumineux.'));
+      return;
+    }
+    // Accumuler des Buffer puis décoder une seule fois : décoder morceau par morceau
+    // coupe les caractères UTF-8 multioctets situés à la frontière de deux paquets.
+    const chunks: Buffer[] = [];
     let size = 0;
+    let aborted = false;
     req.on('data', (chunk: Buffer) => {
+      if (aborted) return;
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
+        aborted = true;
         reject(new Error('Payload RPC trop volumineux.'));
         req.destroy();
         return;
       }
-      body += chunk.toString('utf8');
+      chunks.push(chunk);
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => {
+      if (!aborted) resolve(Buffer.concat(chunks).toString('utf8'));
+    });
     req.on('error', reject);
   });
 }

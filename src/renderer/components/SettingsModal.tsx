@@ -34,13 +34,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ state, onClose }) 
 
   const handleAddService = async () => {
     if (!svcName.trim() || !svcUrl.trim()) return;
-    await window.gdocsApi.addCustomService({
-      name: svcName.trim(),
-      url: svcUrl.trim().startsWith('http') ? svcUrl.trim() : `https://${svcUrl.trim()}`,
-      iconText: '🌐',
-    });
-    setSvcName('');
-    setSvcUrl('');
+    try {
+      await window.gdocsApi.addCustomService({
+        name: svcName.trim(),
+        url: svcUrl.trim().startsWith('http') ? svcUrl.trim() : `https://${svcUrl.trim()}`,
+        iconText: '🌐',
+      });
+      setSvcName('');
+      setSvcUrl('');
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -186,6 +190,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ state, onClose }) 
                 {state.remoteBridge.paused ? 'Reprendre le contrôle' : 'Mettre en pause'}
               </button>
             )}
+          </div>
+          {state.remoteBridge.enabled && (
+            <div className="btn-row" style={{ justifyContent: 'flex-start' }}>
+              <button
+                className={`btn ${state.remoteBridge.allowEvaluate ? 'danger' : ''}`}
+                onClick={() =>
+                  void window.gdocsApi.setRemoteBridgeAllowEvaluate(!state.remoteBridge.allowEvaluate)
+                }
+              >
+                {state.remoteBridge.allowEvaluate
+                  ? 'Interdire chrome_evaluate'
+                  : 'Autoriser chrome_evaluate'}
+              </button>
+            </div>
+          )}
+          <div className="status-sub">
+            Le pont n’écoute que sur 127.0.0.1 et exige le jeton de session écrit dans
+            ~/.config/mygdoc/remote-bridge.json (0600). chrome_evaluate exécute du JavaScript
+            arbitraire dans votre session Google : à n’autoriser qu’au besoin.
           </div>
           {state.remoteBridge.lastAction && (
             <div className="status-sub">

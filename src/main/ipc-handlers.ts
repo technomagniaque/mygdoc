@@ -198,6 +198,13 @@ export function registerIpcHandlers(ctx: AppContext): void {
     ctx.broadcastState();
   });
 
+  ipcMain.handle(IPC_CHANNELS.REMOTE_BRIDGE_SET_ALLOW_EVALUATE, (_e, allow: boolean) => {
+    const value = allow === true;
+    ctx.settingsStore.setRemoteBridgeAllowEvaluate(value);
+    ctx.remoteBridge.setAllowEvaluate(value);
+    ctx.broadcastState();
+  });
+
   ipcMain.on(IPC_CHANNELS.AUTH_GET_LOGIN_UA_MODE, (event) => {
     event.returnValue = getGoogleLoginUaMode();
   });

@@ -1,5 +1,6 @@
 import { app } from 'electron';
 import type { ServiceKind, TabItem } from '../shared/types';
+import { DEFAULT_SCRIPT_TIMEOUT_MS } from './remote-bridge';
 import type { BridgeTabAdapter, BridgeTabSummary } from './remote-bridge';
 import type { TabManager } from './tab-manager';
 
@@ -113,14 +114,27 @@ export function createElectronBridgeAdapter(tabManager: TabManager): BridgeTabAd
       return toSummary(current, tabManager.getActiveTabId());
     },
 
-    async executeScript<T = unknown>(tabId: string | undefined, script: string): Promise<T> {
+    async executeScript<T = unknown>(
+      tabId: string | undefined,
+      script: string,
+      timeoutMs = DEFAULT_SCRIPT_TIMEOUT_MS
+    ): Promise<T> {
       const { wc } = requireTab(tabId);
-      return await Promise.race([
-        wc.executeJavaScript(script, true) as Promise<T>,
-        new Promise<T>((_resolve, reject) =>
-          setTimeout(() => reject(new Error('Délai dépassé pour executeJavaScript (12s)')), 12000)
-        ),
-      ]);
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          wc.executeJavaScript(script, true) as Promise<T>,
+          new Promise<T>((_resolve, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Délai dépassé pour executeJavaScript (${Math.round(timeoutMs / 1000)} s)`)),
+              timeoutMs
+            );
+          }),
+        ]);
+      } finally {
+        // Sans cela, chaque appel laissait un minuteur actif pendant 12 s.
+        if (timer) clearTimeout(timer);
+      }
     },
 
     async captureScreenshot(tabId, format) {

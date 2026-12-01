@@ -19,6 +19,22 @@ Client de bureau Linux natif (Debian 13 Trixie & CachyOS / Arch Linux sous KDE P
    - Import automatique à l'ouverture depuis Dolphin vers le dossier Drive `Imports_Dolphin` avec conversion en Google Doc.
    - Export automatique toutes les 30 secondes (ou immédiatement sur `Ctrl+S`) vers le fichier local d'origine.
 
+5. **Pont local de contrôle à distance (Antigravity, `agy-brave-bridge`)** — **désactivé par défaut** :
+   - Écoute uniquement sur `127.0.0.1:17381` (ou le premier port libre jusqu'à `17389`).
+   - À chaque démarrage du pont, un jeton aléatoire est écrit avec le port dans `~/.config/mygdoc/remote-bridge.json` (droits `0600`, retiré à l'arrêt).
+   - `POST /rpc` exige : en-tête `X-MyGDoc-Token: <jeton>`, `Content-Type: application/json`, `Host: 127.0.0.1:<port>` et **aucun** en-tête `Origin` / `Sec-Fetch-Site` (une page web ne peut donc pas piloter MyGDoc).
+   - `chrome_evaluate` (JavaScript arbitraire dans la session Google connectée) est refusé tant que « Autoriser chrome_evaluate » n'est pas activé dans les Paramètres.
+   - Les anciens `settings.json` (sans `settingsVersion`) repartent avec le pont désactivé.
+
+   Exemple de client :
+
+   ```bash
+   f=~/.config/mygdoc/remote-bridge.json
+   curl -s "http://127.0.0.1:$(jq -r .port "$f")/rpc" \
+     -H 'Content-Type: application/json' -H "X-MyGDoc-Token: $(jq -r .token "$f")" \
+     -d '{"method":"chrome_list_tabs"}'
+   ```
+
 ## Raccourcis clavier
 
 - `Ctrl+T` : Nouveau Google Doc
