@@ -86,7 +86,8 @@ async function bootstrap(): Promise<void> {
       preload: path.join(__dirname, '..', 'preload', 'host-preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // Preload empaqueté par esbuild (seul require : 'electron') : compatible bac à sable.
+      sandbox: true,
     },
   });
   win.contentView.addChildView(hostView);

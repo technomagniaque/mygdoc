@@ -136,7 +136,9 @@ export class TabManager {
         partition: WORKSPACE_PARTITION,
         preload: path.join(__dirname, '..', 'preload', 'gdocs-preload.js'),
         contextIsolation: true,
-        sandbox: false,
+        // Contenu web distant : renderer dans le bac à sable Chromium. Le preload est
+        // empaqueté par esbuild et n'utilise que ipcRenderer/webFrame (autorisés en bac à sable).
+        sandbox: true,
         nodeIntegration: false,
       },
     });

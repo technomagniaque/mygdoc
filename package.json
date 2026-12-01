@@ -11,8 +11,8 @@
   "license": "MIT",
   "scripts": {
     "build:main": "tsc -p tsconfig.main.json",
-    "build:preload": "esbuild src/preload/gdocs-preload.ts --bundle --outfile=dist/preload/gdocs-preload.js --platform=node --main-fields=module,main --target=node20 --external:electron",
-    "build:renderer": "esbuild src/renderer/main.tsx --bundle --outfile=dist/renderer/bundle.js --platform=browser --target=chrome130 --loader:.tsx=tsx --loader:.ts=ts --loader:.css=css && cp src/renderer/index.html dist/renderer/index.html",
+    "build:preload": "esbuild src/preload/gdocs-preload.ts src/preload/host-preload.ts --bundle --outdir=dist/preload --platform=node --format=cjs --main-fields=module,main --target=chrome130 --external:electron",
+    "build:renderer": "esbuild src/renderer/main.tsx --bundle --minify --define:process.env.NODE_ENV=\\\"production\\\" --outfile=dist/renderer/bundle.js --platform=browser --target=chrome130 --loader:.tsx=tsx --loader:.ts=ts --loader:.css=css && cp src/renderer/index.html dist/renderer/index.html",
     "build": "npm run build:main && npm run build:preload && npm run build:renderer",
     "start": "npm run build && electron .",
     "test": "tsx --test tests/*.test.ts",
