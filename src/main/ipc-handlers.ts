@@ -229,14 +229,17 @@ export function registerIpcHandlers(ctx: AppContext): void {
   });
 
   guard(ctx, IPC_CHANNELS.REMOTE_BRIDGE_SET_ENABLED, 'host', async (_e, enabled: boolean) => {
-    ctx.settingsStore.setRemoteBridgeEnabled(enabled);
-    await ctx.remoteBridge.setEnabled(enabled);
+    // Seul un vrai booléen true active le pont (une valeur « vraie » quelconque ne suffit pas).
+    const value = enabled === true;
+    ctx.settingsStore.setRemoteBridgeEnabled(value);
+    await ctx.remoteBridge.setEnabled(value);
     ctx.broadcastState();
   });
 
   guard(ctx, IPC_CHANNELS.REMOTE_BRIDGE_SET_PAUSED, 'host', (_e, paused: boolean) => {
-    ctx.settingsStore.setRemoteBridgePaused(paused);
-    ctx.remoteBridge.setPaused(paused);
+    const value = paused === true;
+    ctx.settingsStore.setRemoteBridgePaused(value);
+    ctx.remoteBridge.setPaused(value);
     ctx.broadcastState();
   });
 
@@ -260,6 +263,9 @@ export function registerIpcHandlers(ctx: AppContext): void {
     IPC_CHANNELS.AUTH_SET_LOGIN_UA_MODE,
     'host',
     (_e, mode: GoogleLoginUaMode, retryDriveLogin = false) => {
+      if (mode !== 'chrome-coherent' && mode !== 'firefox-login') {
+        throw new Error(`Mode de connexion inconnu : ${String(mode)}`);
+      }
       ctx.settingsStore.setLoginUaMode(mode);
       setGoogleLoginUaMode(mode);
       ctx.tabManager.refreshAllUserAgents();

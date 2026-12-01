@@ -46,6 +46,9 @@ export function conflictBackupPath(localPath: string, now = new Date()): string 
 export function atomicReplaceFile(targetPath: string, data: Buffer): void {
   let mode = 0o644;
   try {
+    // Fichier suivi par un lien symbolique : remplacer la cible, pas le lien
+    // (rename sur le lien le transformait en fichier ordinaire et la cible restait périmée).
+    targetPath = fs.realpathSync(targetPath);
     mode = fs.statSync(targetPath).mode & 0o7777;
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;

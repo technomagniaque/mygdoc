@@ -180,10 +180,11 @@ export class GoogleAuthManager {
         }
 
         const reqUrl = new URL(req.url, redirectUri);
-        const state = reqUrl.searchParams.get('state') || '';
-        const stateOk =
-          state.length === expectedState.length &&
-          crypto.timingSafeEqual(Buffer.from(state), Buffer.from(expectedState));
+        const state = Buffer.from(reqUrl.searchParams.get('state') || '', 'utf8');
+        const expected = Buffer.from(expectedState, 'utf8');
+        // Comparer les longueurs en octets : à longueur de chaîne égale, un state contenant des
+        // caractères multioctets faisait lever timingSafeEqual (rejet non géré dans le gestionnaire).
+        const stateOk = state.length === expected.length && crypto.timingSafeEqual(state, expected);
         if (!stateOk) {
           // Requête étrangère : on la refuse sans interrompre la vraie connexion en cours.
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });

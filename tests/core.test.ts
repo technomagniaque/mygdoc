@@ -254,6 +254,22 @@ test('unpackCrxToDir ne remplace pas un dossier quand la version est identique',
   }
 });
 
+test('atomicReplaceFile remplace la cible d’un lien symbolique sans casser le lien', async () => {
+  const { atomicReplaceFile } = await import('../src/main/drive-sync');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mygdoc-sync-link-'));
+  try {
+    const real = path.join(tmpDir, 'reel.odt');
+    const link = path.join(tmpDir, 'lien.odt');
+    fs.writeFileSync(real, 'ancien');
+    fs.symlinkSync(real, link);
+    atomicReplaceFile(link, Buffer.from('nouveau'));
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(real, 'utf8'), 'nouveau');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('isSafeExternalUrl : seulement http, https et mailto', async () => {
   const { isSafeExternalUrl } = await import('../src/main/ua-helpers');
   assert.equal(isSafeExternalUrl('https://example.org/a'), true);
