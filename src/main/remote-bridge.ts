@@ -162,6 +162,8 @@ export class MyGDocRemoteBridge {
   private lastAction?: string;
   private lastActionAt?: string;
   private lastError?: string;
+  /** Démarrages et arrêts exécutés l'un après l'autre (voir serialize). */
+  private lifecycle: Promise<void> = Promise.resolve();
 
   constructor(opts: RemoteBridgeOptions) {
     this.adapter = opts.adapter;
@@ -218,10 +220,35 @@ export class MyGDocRemoteBridge {
     this.onStatusChange?.();
   }
 
-  async start(): Promise<void> {
+  /**
+   * Exécute les démarrages/arrêts l'un après l'autre. Sans cela, deux activations
+   * rapprochées ouvraient deux serveurs (le premier n'était jamais fermé), et une
+   * désactivation pendant le démarrage laissait le pont écouter alors qu'il était désactivé.
+   */
+  private serialize(fn: () => Promise<void>): Promise<void> {
+    const run = this.lifecycle.then(fn, fn);
+    this.lifecycle = run.catch(() => undefined);
+    return run;
+  }
+
+  start(): Promise<void> {
+    return this.serialize(() => this.doStart());
+  }
+
+  stop(): Promise<void> {
+    return this.serialize(() => this.doStop());
+  }
+
+  private async doStart(): Promise<void> {
     if (!this.enabled || this.server) return;
 
     this.lastError = undefined;
+    const lastPort = this.basePort + PORT_SCAN_RANGE - 1;
+    if (!Number.isInteger(this.basePort) || this.basePort < 1 || lastPort > 65535) {
+      this.lastError = `Port de base du pont invalide (${String(this.basePort)}) : vérifiez MYGDOC_BRIDGE_PORT (1-${65535 - PORT_SCAN_RANGE + 1}).`;
+      this.onStatusChange?.();
+      return;
+    }
     for (let offset = 0; offset < PORT_SCAN_RANGE; offset += 1) {
       const candidatePort = this.basePort + offset;
       try {
@@ -245,7 +272,7 @@ export class MyGDocRemoteBridge {
             this.lastError = `Fichier de session du pont impossible à écrire (${this.sessionFilePath}) : ${
               err instanceof Error ? err.message : String(err)
             }`;
-            await this.stop();
+            await this.doStop();
             return;
           }
         }
@@ -266,7 +293,7 @@ export class MyGDocRemoteBridge {
     this.onStatusChange?.();
   }
 
-  async stop(): Promise<void> {
+  private async doStop(): Promise<void> {
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
@@ -726,7 +753,11 @@ export class MyGDocRemoteBridge {
         const rawBody = await readJsonBody(req);
         parsed = JSON.parse(rawBody || '{}') as { method?: unknown; params?: unknown };
       } catch (err) {
-        sendJson(400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        if (err instanceof PayloadTooLargeError) res.setHeader('Connection', 'close');
+        sendJson(err instanceof PayloadTooLargeError ? 413 : 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
         return;
       }
       if (typeof parsed?.method !== 'string' || !parsed.method) {
@@ -746,11 +777,17 @@ export class MyGDocRemoteBridge {
   }
 }
 
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super(`Payload RPC trop volumineux (maximum ${MAX_BODY_BYTES} octets).`);
+  }
+}
+
 function readJsonBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-      reject(new Error('Payload RPC trop volumineux.'));
+      reject(new PayloadTooLargeError());
       return;
     }
     // Accumuler des Buffer puis décoder une seule fois : décoder morceau par morceau
@@ -763,8 +800,9 @@ function readJsonBody(req: http.IncomingMessage): Promise<string> {
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
         aborted = true;
-        reject(new Error('Payload RPC trop volumineux.'));
-        req.destroy();
+        reject(new PayloadTooLargeError());
+        // Ne plus lire la suite ; la réponse 413 ferme la connexion.
+        req.pause();
         return;
       }
       chunks.push(chunk);

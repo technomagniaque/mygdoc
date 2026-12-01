@@ -392,3 +392,52 @@ test('chrome_wait_for reçoit un délai d’exécution plus long que son propre 
     await bridge.stop();
   }
 });
+
+test('Activations et désactivations rapprochées : un seul serveur, état final respecté', async () => {
+  const bridge = new MyGDocRemoteBridge({ adapter: createMockAdapter(), basePort: 19381 });
+  try {
+    await Promise.all([bridge.setEnabled(true), bridge.setEnabled(true)]);
+    const port = bridge.getStatus().port!;
+    assert.equal(bridge.getStatus().listening, true);
+    // Un second serveur aurait pris le port suivant : il doit rester libre.
+    await assert.rejects(
+      httpRaw(port + 1, 'GET', '/health', { headers: { Host: `127.0.0.1:${port + 1}` } })
+    );
+
+    // Désactivation demandée pendant le démarrage : le pont ne doit pas rester à l'écoute.
+    await bridge.setEnabled(false);
+    const starting = bridge.setEnabled(true);
+    const stopping = bridge.setEnabled(false);
+    await Promise.all([starting, stopping]);
+    assert.equal(bridge.getStatus().listening, false);
+    await assert.rejects(httpRaw(port, 'GET', '/health'));
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test('Port de base invalide : erreur explicite, aucune écoute', async () => {
+  const bridge = new MyGDocRemoteBridge({ adapter: createMockAdapter(), basePort: 65530, enabled: true });
+  await bridge.start();
+  try {
+    assert.equal(bridge.getStatus().listening, false);
+    assert.match(String(bridge.getStatus().error), /Port de base du pont invalide/);
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test('Corps trop volumineux : 413, même avec le bon jeton', async () => {
+  const bridge = await startBridge();
+  try {
+    const big = JSON.stringify({ method: 'chrome_status', params: { pad: 'x'.repeat(1024 * 1024 + 10) } });
+    const res = await httpRaw(bridge.getStatus().port!, 'POST', '/rpc', {
+      body: big,
+      headers: { 'Content-Type': 'application/json', [BRIDGE_TOKEN_HEADER]: bridge.getSessionToken() },
+    });
+    assert.equal(res.status, 413);
+    assert.equal(res.body.ok, false);
+  } finally {
+    await bridge.stop();
+  }
+});
